@@ -114,6 +114,11 @@ class ShareMouseConnectionService : Service() {
     private var activeSocket: Socket? = null
     private var activeUdpSocket: DatagramSocket? = null
     private var wifiLock: WifiManager.WifiLock? = null
+    private val writerLock = Any()
+
+    @Volatile
+    private var activeWriter: OutputStreamWriter? = null
+    private var clipboardListener: android.content.ClipboardManager.OnPrimaryClipChangedListener? = null
 
     private data class IncomingFile(
         val id: String,
@@ -125,11 +130,26 @@ class ShareMouseConnectionService : Service() {
 
     private var activeIncomingFile: IncomingFile? = null
 
+    fun sendJsonBlocking(obj: JSONObject): Boolean {
+        return try {
+            synchronized(writerLock) {
+                val w = activeWriter ?: return false
+                w.write(obj.toString() + "\n")
+                w.flush()
+            }
+            true
+        } catch (_: Exception) {
+            false
+        }
+    }
+
     override fun onBind(intent: Intent?): IBinder? = null
 
     override fun onCreate() {
         super.onCreate()
         createNotificationChannel()
+        ShareMouseEventBus.activeConnectionService = this
+        clipboardListener = ClipboardSyncManager.registerListener(this)
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
@@ -150,6 +170,11 @@ class ShareMouseConnectionService : Service() {
     }
 
     override fun onDestroy() {
+        ClipboardSyncManager.unregisterListener(this, clipboardListener)
+        clipboardListener = null
+        if (ShareMouseEventBus.activeConnectionService === this) {
+            ShareMouseEventBus.activeConnectionService = null
+        }
         disconnectNow()
         scope.cancel()
         super.onDestroy()
@@ -304,6 +329,9 @@ class ShareMouseConnectionService : Service() {
 
                     val writer = OutputStreamWriter(socket.getOutputStream(), Charsets.UTF_8)
                     val reader = BufferedReader(InputStreamReader(socket.getInputStream(), Charsets.UTF_8))
+                    synchronized(writerLock) {
+                        activeWriter = writer
+                    }
 
                     // Send Android hello with real display metrics + UDP fast-path port
                     val dm = resources.displayMetrics
@@ -318,10 +346,7 @@ class ShareMouseConnectionService : Service() {
                             put("udp_port", udpPort)
                         }
                     }
-                    synchronized(writer) {
-                        writer.write(hello.toString() + "\n")
-                        writer.flush()
-                    }
+                    sendJsonBlocking(hello)
 
                     ShareMouseEventBus.connectionState.value = ConnectionState(
                         connected = true,
@@ -335,17 +360,11 @@ class ShareMouseConnectionService : Service() {
                     // Forward outgoing events (e.g., edge_return, clipboard)
                     val sendJob = launch {
                         ShareMouseEventBus.outgoingMessages.collect { outObj ->
-                            try {
-                                synchronized(writer) {
-                                    writer.write(outObj.toString() + "\n")
-                                    writer.flush()
-                                }
-                            } catch (_: Exception) {
-                            }
+                            sendJsonBlocking(outObj)
                         }
                     }
 
-                    // Read incoming mouse/keyboard events
+                    // Read incoming mouse/keyboard/clipboard/file events
                     while (isActive) {
                         val line = reader.readLine() ?: break
                         if (line.isBlank()) continue
@@ -369,6 +388,10 @@ class ShareMouseConnectionService : Service() {
                                         )
                                     updateNotification("$pcName 연결됨 ($label)")
                                 }
+                                "clipboard" -> ClipboardSyncManager.handleIncomingText(this@ShareMouseConnectionService, obj)
+                                "clip_bin_start" -> ClipboardSyncManager.handleBinStart(this@ShareMouseConnectionService, obj)
+                                "clip_bin_chunk" -> ClipboardSyncManager.handleBinChunk(obj)
+                                "clip_bin_end" -> ClipboardSyncManager.handleBinEnd(this@ShareMouseConnectionService, obj)
                                 "file_start" -> handleFileStart(obj)
                                 "file_chunk" -> handleFileChunk(obj)
                                 "file_end" -> handleFileEnd(obj)
@@ -383,7 +406,11 @@ class ShareMouseConnectionService : Service() {
                 } catch (e: Exception) {
                     ShareMouseEventBus.log("[$label] 연결 실패/종료: ${e.message}")
                 } finally {
+                    synchronized(writerLock) {
+                        activeWriter = null
+                    }
                     abortIncomingFile()
+                    ClipboardSyncManager.abortAllIncoming()
                     udpJob?.cancel()
                     try {
                         udpSock?.close()

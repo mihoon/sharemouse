@@ -28,6 +28,9 @@ object ShareMouseEventBus {
     @Volatile
     var activeAccessibilityService: ShareMouseAccessibilityService? = null
 
+    @Volatile
+    var activeConnectionService: ShareMouseConnectionService? = null
+
     fun log(msg: String) {
         logs.tryEmit(msg)
     }

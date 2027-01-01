@@ -123,14 +123,30 @@ class MainActivity : AppCompatActivity() {
             ShareMouseConnectionService.stopConnect(this)
         }
 
+        findViewById<Button>(R.id.btnSendClipboard).setOnClickListener {
+            ClipboardSyncManager.syncFromAndroid(this, force = true)
+        }
+
+        findViewById<Button>(R.id.btnCheckUpdate).setOnClickListener {
+            AutoUpdater.checkForUpdate(this, silentIfUpToDate = false)
+        }
+
         observeBus()
         ensurePermissions()
+        AutoUpdater.checkForUpdate(this, silentIfUpToDate = true)
     }
 
     override fun onResume() {
         super.onResume()
         wifiDirect.start()
         refreshAccessibilityStatus()
+    }
+
+    override fun onWindowFocusChanged(hasFocus: Boolean) {
+        super.onWindowFocusChanged(hasFocus)
+        if (hasFocus && ShareMouseEventBus.connectionState.value.connected) {
+            ClipboardSyncManager.syncFromAndroid(this, force = false)
+        }
     }
 
     override fun onPause() {

@@ -1,5 +1,8 @@
 package com.sharemouse.android
 
+import android.content.ClipDescription
+import android.content.ClipboardManager
+import android.content.Context
 import android.graphics.Color
 import android.inputmethodservice.InputMethodService
 import android.view.Gravity
@@ -8,6 +11,9 @@ import android.view.View
 import android.view.inputmethod.EditorInfo
 import android.widget.LinearLayout
 import android.widget.TextView
+import androidx.core.view.inputmethod.EditorInfoCompat
+import androidx.core.view.inputmethod.InputConnectionCompat
+import androidx.core.view.inputmethod.InputContentInfoCompat
 
 /**
  * Lightweight virtual keyboard (IME) so PC keyboard input (Korean 2-set & English)
@@ -19,15 +25,19 @@ class ShareMouseImeService : InputMethodService() {
     private var koreanMode = true
     private var modeBadge: TextView? = null
     private var lastComposeEditTime = 0L
+    private var clipboardListener: ClipboardManager.OnPrimaryClipChangedListener? = null
 
     fun isInputActive(): Boolean = currentInputConnection != null
 
     override fun onCreate() {
         super.onCreate()
         ShareMouseEventBus.activeImeService = this
+        clipboardListener = ClipboardSyncManager.registerListener(this)
     }
 
     override fun onDestroy() {
+        ClipboardSyncManager.unregisterListener(this, clipboardListener)
+        clipboardListener = null
         if (ShareMouseEventBus.activeImeService === this) {
             ShareMouseEventBus.activeImeService = null
         }
@@ -139,9 +149,23 @@ class ShareMouseImeService : InputMethodService() {
             flushComposing()
             return when (vk) {
                 0x41 -> ic.performContextMenuAction(android.R.id.selectAll)
-                0x43 -> ic.performContextMenuAction(android.R.id.copy)
-                0x56 -> ic.performContextMenuAction(android.R.id.paste)
-                0x58 -> ic.performContextMenuAction(android.R.id.cut)
+                0x43 -> {
+                    val ok = ic.performContextMenuAction(android.R.id.copy)
+                    ClipboardSyncManager.scheduleSyncFromAndroid(this)
+                    ok
+                }
+                0x56 -> {
+                    if (commitClipboardMediaIfSupported(ic)) {
+                        true
+                    } else {
+                        ic.performContextMenuAction(android.R.id.paste)
+                    }
+                }
+                0x58 -> {
+                    val ok = ic.performContextMenuAction(android.R.id.cut)
+                    ClipboardSyncManager.scheduleSyncFromAndroid(this)
+                    ok
+                }
                 else -> false
             }
         }
@@ -257,6 +281,46 @@ class ShareMouseImeService : InputMethodService() {
         }
 
         return false
+    }
+
+    private fun commitClipboardMediaIfSupported(ic: android.view.inputmethod.InputConnection): Boolean {
+        val editorInfo = currentInputEditorInfo ?: return false
+        val supportedMimes = EditorInfoCompat.getContentMimeTypes(editorInfo)
+        if (supportedMimes.isEmpty()) return false
+
+        val cm = getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager ?: return false
+        val clip = try {
+            cm.primaryClip
+        } catch (_: Exception) {
+            null
+        } ?: return false
+        if (clip.itemCount == 0) return false
+        val uri = clip.getItemAt(0).uri ?: return false
+        val mime = contentResolver.getType(uri)
+            ?: (if (clip.description.mimeTypeCount > 0) clip.description.getMimeType(0) else null)
+            ?: return false
+
+        val accepted = supportedMimes.any { pattern ->
+            ClipDescription.compareMimeTypes(mime, pattern)
+        }
+        if (!accepted) return false
+
+        return try {
+            val contentInfo = InputContentInfoCompat(
+                uri,
+                ClipDescription("ShareMouse", arrayOf(mime)),
+                null
+            )
+            InputConnectionCompat.commitContent(
+                ic,
+                editorInfo,
+                contentInfo,
+                InputConnectionCompat.INPUT_CONTENT_GRANT_READ_URI_PERMISSION,
+                null
+            )
+        } catch (_: Exception) {
+            false
+        }
     }
 
     private fun sendAndroidKey(keyCode: Int): Boolean {
