@@ -11,15 +11,17 @@ from __future__ import annotations
 import ctypes
 import datetime
 import sys
+import tempfile
 import threading
 from pathlib import Path
 from typing import Any
 
-from PyQt6.QtCore import QPointF, QSettings, Qt, QObject, pyqtSignal
-from PyQt6.QtGui import QAction, QColor, QLinearGradient, QPainter, QPainterPath, QPen, QPixmap, QIcon
+from PyQt6.QtCore import QPointF, QSettings, Qt, QObject, QTimer, QUrl, pyqtSignal
+from PyQt6.QtGui import QAction, QColor, QDesktopServices, QLinearGradient, QPainter, QPainterPath, QPen, QPixmap, QIcon
 from PyQt6.QtWidgets import (
     QApplication,
     QButtonGroup,
+    QCheckBox,
     QGridLayout,
     QGroupBox,
     QHBoxLayout,
@@ -27,6 +29,7 @@ from PyQt6.QtWidgets import (
     QLineEdit,
     QMainWindow,
     QMenu,
+    QMessageBox,
     QPlainTextEdit,
     QPushButton,
     QRadioButton,
@@ -37,10 +40,20 @@ from PyQt6.QtWidgets import (
 )
 
 from adb_bridge import AdbState, WirelessAdbBridge
+from clipboard_sync import ClipboardSyncManager
 from file_transfer import FileTransferManager, cancel_explorer_drag, get_dragged_explorer_files
 from input_hook import InputHookEngine
 from protocol import DEFAULT_TCP_PORT
 from server import ConnectedClient, ShareMouseServer, get_local_ipv4_addresses
+from updater import (
+    ReleaseInfo,
+    apply_windows_exe_update,
+    check_latest_release,
+    download_file,
+    is_frozen_exe,
+    try_git_pull_update,
+)
+from version import APP_VERSION
 from wifi_direct import WiFiDirectState, WindowsWiFiDirectManager
 
 
@@ -97,6 +110,11 @@ class UiSignals(QObject):
     client_disconnected = pyqtSignal()
     phone_mode_changed = pyqtSignal(bool)
     incoming_message = pyqtSignal(dict)
+    update_available = pyqtSignal(object)
+    update_status = pyqtSignal(str)
+    restore_update_btn = pyqtSignal()
+    open_url = pyqtSignal(str)
+    quit_requested = pyqtSignal()
 
 
 DARK_QSS = """
@@ -183,8 +201,8 @@ QLabel#badgeControl {
 class ShareMouseWindow(QMainWindow):
     def __init__(self) -> None:
         super().__init__()
-        self.setWindowTitle("ShareMouse — PC ↔ 스마트폰 마우스·키보드 공유")
-        self.setMinimumSize(660, 740)
+        self.setWindowTitle(f"ShareMouse v{APP_VERSION} — PC ↔ 스마트폰 마우스·키보드·클립보드 공유")
+        self.setMinimumSize(660, 760)
         self.setWindowIcon(create_app_icon(False))
         self.setAcceptDrops(True)
 
@@ -196,12 +214,18 @@ class ShareMouseWindow(QMainWindow):
         self.signals.client_disconnected.connect(self._on_client_disconnected)
         self.signals.phone_mode_changed.connect(self._on_phone_mode_changed)
         self.signals.incoming_message.connect(self._on_incoming_message)
+        self.signals.update_available.connect(self._on_update_available)
+        self.signals.update_status.connect(self._on_update_status)
+        self.signals.restore_update_btn.connect(self._restore_update_button)
+        self.signals.open_url.connect(lambda u: QDesktopServices.openUrl(QUrl(u)))
+        self.signals.quit_requested.connect(self._quit_app)
 
         self._last_auto_wfd_peer_ip = ""
         self._force_quit = False
         self._tray_notified = False
         self._settings = QSettings("ShareMouse", "ShareMouse")
         self._loading_settings = False
+        self._checking_update = False
 
         # Core engines
         self.server = ShareMouseServer(
@@ -224,6 +248,11 @@ class ShareMouseWindow(QMainWindow):
             server=self.server,
             on_log=lambda s: self.signals.log_msg.emit(s),
         )
+        self.clipboard_sync = ClipboardSyncManager(
+            server=self.server,
+            on_log=lambda s: self.signals.log_msg.emit(s),
+            parent=self,
+        )
         self.hook = InputHookEngine(
             on_event=self._handle_hook_event,
             on_mode_changed=lambda active: self.signals.phone_mode_changed.emit(active),
@@ -239,7 +268,8 @@ class ShareMouseWindow(QMainWindow):
         self.wfd.start()
         self.adb.start()
         self.hook.start()
-        self._append_log("ShareMouse 준비 완료! 스마트폰 앱에서 Wi-Fi Direct 또는 같은 Wi-Fi로 연결하세요.")
+        self._append_log(f"ShareMouse v{APP_VERSION} 준비 완료! 스마트폰 앱에서 Wi-Fi Direct 또는 같은 Wi-Fi로 연결하세요.")
+        QTimer.singleShot(3000, lambda: self._check_updates_async(silent=True))
 
     def _build_ui(self) -> None:
         root = QWidget()
@@ -249,12 +279,16 @@ class ShareMouseWindow(QMainWindow):
 
         # Header
         header = QHBoxLayout()
-        title = QLabel("ShareMouse")
+        title = QLabel(f"ShareMouse v{APP_VERSION}")
         title.setStyleSheet("font-size: 20px; font-weight: bold; color: #F8FAFC;")
+        self.btn_update = QPushButton("업데이트 확인")
+        self.btn_update.setObjectName("secondary")
+        self.btn_update.clicked.connect(lambda: self._check_updates_async(silent=False))
         self.status_badge = QLabel("연결 대기 중")
         self.status_badge.setObjectName("badgeDisconnected")
         header.addWidget(title)
         header.addStretch()
+        header.addWidget(self.btn_update)
         header.addWidget(self.status_badge)
         layout.addLayout(header)
 
@@ -331,8 +365,13 @@ class ShareMouseWindow(QMainWindow):
         sens_row.addWidget(self.lbl_sens)
         ctrl_layout.addLayout(sens_row)
 
+        self.chk_auto_clip = QCheckBox("양방향 클립보드 자동 동기화 (텍스트 · 이미지 · 파일 복사/붙여넣기)")
+        self.chk_auto_clip.setChecked(True)
+        self.chk_auto_clip.toggled.connect(self._on_auto_clip_toggled)
+        ctrl_layout.addWidget(self.chk_auto_clip)
+
         hint = QLabel(
-            "💡 전환: Ctrl+Alt+S (복귀: Esc×2) | 폰 탐색: Esc (뒤로), F1 (홈), F2 (최근 앱), F3 (알림창) | 📁 탐색기 파일을 폰 방향 가장자리(또는 이 창)로 드래그하면 폰(Download/ShareMouse)으로 복사됩니다."
+            "💡 전환: Ctrl+Alt+S (복귀: Esc×2) | 📋 PC↔폰 어디서든 복사한 텍스트·이미지·파일을 Ctrl+V로 바로 붙여넣기 | 📁 탐색기 파일을 가장자리(또는 이 창)로 드래그하면 폰(Download/ShareMouse)으로 복사됩니다."
         )
         hint.setStyleSheet("color: #93C5FD; font-size: 12px;")
         hint.setWordWrap(True)
@@ -343,7 +382,7 @@ class ShareMouseWindow(QMainWindow):
         self.btn_switch.setEnabled(False)
         self.btn_switch.clicked.connect(lambda: self.hook.set_phone_mode(not self.hook.phone_mode))
 
-        self.btn_clip = QPushButton("클립보드 폰으로 전송")
+        self.btn_clip = QPushButton("클립보드 폰으로 전송 (텍스트·이미지·파일)")
         self.btn_clip.setObjectName("secondary")
         self.btn_clip.setEnabled(False)
         self.btn_clip.clicked.connect(self._send_clipboard)
@@ -381,9 +420,12 @@ class ShareMouseWindow(QMainWindow):
         menu = QMenu()
         act_show = QAction("창 열기", self)
         act_show.triggered.connect(self.showNormal)
+        act_update = QAction("업데이트 확인", self)
+        act_update.triggered.connect(lambda: self._check_updates_async(silent=False))
         act_quit = QAction("종료", self)
         act_quit.triggered.connect(self._quit_app)
         menu.addAction(act_show)
+        menu.addAction(act_update)
         menu.addSeparator()
         menu.addAction(act_quit)
         self.tray.setContextMenu(menu)
@@ -473,6 +515,7 @@ class ShareMouseWindow(QMainWindow):
         self.tray.setIcon(create_app_icon(True))
 
     def _on_client_disconnected(self) -> None:
+        self.clipboard_sync.reset_transfers()
         self.hook.set_phone_mode(False)
         self.lbl_client.setText("연결된 스마트폰 없음")
         self.status_badge.setText("연결 대기 중")
@@ -507,8 +550,21 @@ class ShareMouseWindow(QMainWindow):
             saved_wadb = str(self._settings.value("wireless_adb", ""))
             if saved_wadb:
                 self.et_wireless_adb.setText(saved_wadb)
+
+            auto_clip_val = self._settings.value("auto_clipboard_sync", True)
+            auto_clip = str(auto_clip_val).lower() not in ("false", "0", "no")
+            self.chk_auto_clip.setChecked(auto_clip)
+            self.clipboard_sync.set_auto_sync_enabled(auto_clip)
         finally:
             self._loading_settings = False
+
+    def _on_auto_clip_toggled(self, checked: bool) -> None:
+        self.clipboard_sync.set_auto_sync_enabled(checked)
+        if not self._loading_settings:
+            self._settings.setValue("auto_clipboard_sync", checked)
+            self._settings.sync()
+            state_str = "켜짐" if checked else "꺼짐"
+            self._append_log(f"양방향 클립보드 자동 동기화: {state_str}")
 
     def _on_edge_selected(self, checked: bool) -> None:
         if not checked:
@@ -538,6 +594,8 @@ class ShareMouseWindow(QMainWindow):
         edge = btn.property("edge_val") if btn else "right"
         self.server.send({"type": "mode", "active": active, "edge": edge})
         if active:
+            if self.clipboard_sync.auto_sync_enabled:
+                self.clipboard_sync.sync_local_to_phone(force=False, allow_large_files=False)
             self.status_badge.setText("스마트폰 제어 중 (Ctrl+Alt+S / Esc×2 복귀)")
             self.status_badge.setObjectName("badgeControl")
             self.btn_switch.setText("PC 제어로 복귀 (Ctrl+Alt+S)")
@@ -583,15 +641,12 @@ class ShareMouseWindow(QMainWindow):
             event.acceptProposedAction()
 
     def _on_incoming_message(self, msg: dict[str, Any]) -> None:
+        if self.clipboard_sync.handle_message(msg):
+            return
         msg_type = msg.get("type")
         if msg_type == "edge_return":
             ratio = msg.get("y_ratio")
             self.hook.set_phone_mode(False, return_y_ratio=float(ratio) if ratio is not None else None)
-        elif msg_type == "clipboard":
-            text = str(msg.get("text", ""))
-            if text:
-                QApplication.clipboard().setText(text)
-                self._append_log(f"스마트폰 클립보드 수신 ({len(text)}자)")
         elif msg_type == "file_ack":
             name = str(msg.get("name", ""))
             ok = bool(msg.get("ok", False))
@@ -602,12 +657,99 @@ class ShareMouseWindow(QMainWindow):
                 self._append_log(f"[파일 전송] ❌ 스마트폰 저장 실패({name}): {err}")
 
     def _send_clipboard(self) -> None:
-        text = QApplication.clipboard().text()
-        if not text:
-            self._append_log("PC 클립보드가 비어 있습니다.")
+        self.clipboard_sync.sync_local_to_phone(force=True, allow_large_files=True)
+
+    # ------------------------------------------------------------------
+    # Auto-update (GitHub Releases)
+    # ------------------------------------------------------------------
+
+    def _check_updates_async(self, silent: bool = True) -> None:
+        if self._checking_update:
             return
-        if self.server.send({"type": "clipboard", "text": text}):
-            self._append_log(f"클립보드 전송 완료 ({len(text)}자)")
+        self._checking_update = True
+        if not silent:
+            self.btn_update.setEnabled(False)
+            self.btn_update.setText("확인 중...")
+
+        def worker() -> None:
+            try:
+                release = check_latest_release()
+                if release is not None:
+                    self.signals.update_available.emit(release)
+                elif not silent:
+                    self.signals.update_status.emit(f"현재 최신 버전입니다 (v{APP_VERSION}).")
+            except Exception as exc:
+                if not silent:
+                    self.signals.update_status.emit(f"업데이트 확인 실패: {exc}")
+            finally:
+                self._checking_update = False
+                if not silent:
+                    self.signals.restore_update_btn.emit()
+
+        threading.Thread(target=worker, daemon=True, name="UpdateChecker").start()
+
+    def _restore_update_button(self) -> None:
+        self.btn_update.setEnabled(True)
+        self.btn_update.setText("업데이트 확인")
+
+    def _on_update_status(self, message: str) -> None:
+        self._append_log(f"[업데이트] {message}")
+        QMessageBox.information(self, "ShareMouse 업데이트", message)
+
+    def _on_update_available(self, release: ReleaseInfo) -> None:
+        self._append_log(f"[업데이트] 새 버전 발견: {release.tag_name} (현재 v{APP_VERSION})")
+        notes_preview = f"\n\n{release.notes[:400]}" if release.notes else ""
+        reply = QMessageBox.question(
+            self,
+            "ShareMouse 업데이트 가능",
+            f"새 버전 {release.tag_name}이(가) 출시되었습니다.\n"
+            f"현재 버전: v{APP_VERSION}{notes_preview}\n\n"
+            "지금 자동으로 업데이트할까요?",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.Yes,
+        )
+        if reply != QMessageBox.StandardButton.Yes:
+            return
+        self._perform_update_async(release)
+
+    def _perform_update_async(self, release: ReleaseInfo) -> None:
+        self.btn_update.setEnabled(False)
+        self.btn_update.setText("업데이트 중...")
+
+        if not is_frozen_exe():
+            def git_worker() -> None:
+                ok, out = try_git_pull_update()
+                if ok:
+                    self.signals.update_status.emit(f"소스 업데이트 완료:\n{out}\n프로그램을 다시 시작해 주세요.")
+                else:
+                    self.signals.log_msg.emit(f"[업데이트] git pull 건너뜀({out}) — 릴리스 페이지를 엽니다.")
+                    self.signals.open_url.emit(release.html_url)
+                self.signals.restore_update_btn.emit()
+
+            threading.Thread(target=git_worker, daemon=True, name="GitUpdater").start()
+            return
+
+        if not release.exe_url:
+            QDesktopServices.openUrl(QUrl(release.html_url))
+            self._restore_update_button()
+            return
+
+        def exe_worker() -> None:
+            try:
+                self.signals.log_msg.emit(f"[업데이트] {release.tag_name} ShareMouse.exe 다운로드 중...")
+                tmp_exe = Path(tempfile.gettempdir()) / f"ShareMouse_{release.version}.exe"
+                download_file(release.exe_url, tmp_exe)
+                self.signals.log_msg.emit("[업데이트] 다운로드 완료 — 앱을 재시작하여 업데이트를 적용합니다...")
+                if apply_windows_exe_update(tmp_exe):
+                    self.signals.quit_requested.emit()
+                else:
+                    self.signals.update_status.emit("자동 교체를 시작하지 못했습니다. 릴리스 페이지에서 직접 받아주세요.")
+                    self.signals.restore_update_btn.emit()
+            except Exception as exc:
+                self.signals.update_status.emit(f"업데이트 다운로드/적용 실패: {exc}")
+                self.signals.restore_update_btn.emit()
+
+        threading.Thread(target=exe_worker, daemon=True, name="ExeUpdater").start()
 
     def _quit_app(self) -> None:
         self._force_quit = True

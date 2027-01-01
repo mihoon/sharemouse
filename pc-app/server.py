@@ -263,7 +263,7 @@ class ShareMouseServer:
         try:
             while not self._stop_event.is_set():
                 try:
-                    chunk = conn.recv(4096)
+                    chunk = conn.recv(65536)
                 except socket.timeout:
                     continue
                 if not chunk:

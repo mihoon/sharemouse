@@ -221,6 +221,7 @@ class ShareMouseAccessibilityService : AccessibilityService() {
                     wakeScreenIfNeeded()
                     switchToShareMouseIme()
                 } else {
+                    ClipboardSyncManager.syncFromAndroid(ShareMouseEventBus.activeImeService ?: this, force = false)
                     restorePreviousIme()
                 }
                 cursorView?.updateCursor(cursorX, cursorY, controlActive)
@@ -299,15 +300,6 @@ class ShareMouseAccessibilityService : AccessibilityService() {
                     "home" -> performGlobalAction(GLOBAL_ACTION_HOME)
                     "recents" -> performGlobalAction(GLOBAL_ACTION_RECENTS)
                     "notifications" -> performGlobalAction(GLOBAL_ACTION_NOTIFICATIONS)
-                }
-            }
-
-            "clipboard" -> {
-                val text = msg.optString("text", "")
-                if (text.isNotEmpty()) {
-                    val cm = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-                    cm.setPrimaryClip(ClipData.newPlainText("ShareMouse", text))
-                    ShareMouseEventBus.log("[클립보드] PC에서 ${text.length}자 복사됨")
                 }
             }
 
@@ -440,6 +432,7 @@ class ShareMouseAccessibilityService : AccessibilityService() {
                 pendingFastDx.set(0)
                 pendingFastDy.set(0)
                 cursorView?.updateCursor(cursorX, cursorY, false)
+                ClipboardSyncManager.syncFromAndroid(ShareMouseEventBus.activeImeService ?: this, force = false)
                 restorePreviousIme()
                 val ratio = if (pcEdge == "left" || pcEdge == "right") {
                     (cursorY / screenH).coerceIn(0.05f, 0.95f)
@@ -585,11 +578,13 @@ class ShareMouseAccessibilityService : AccessibilityService() {
         }
         if (ctrl && vk == 0x43) { // Ctrl+C
             focused.performAction(AccessibilityNodeInfo.ACTION_COPY)
+            ClipboardSyncManager.scheduleSyncFromAndroid(ShareMouseEventBus.activeImeService ?: this)
             return
         }
         if (ctrl && vk == 0x58) { // Ctrl+X
             fallbackHangul.reset()
             focused.performAction(AccessibilityNodeInfo.ACTION_CUT)
+            ClipboardSyncManager.scheduleSyncFromAndroid(ShareMouseEventBus.activeImeService ?: this)
             return
         }
 
