@@ -119,9 +119,17 @@ def is_frozen_exe() -> bool:
 
 
 def apply_windows_exe_update(downloaded_exe: Path) -> bool:
-    """Schedule self-replacement of the running ShareMouse.exe and relaunch it."""
+    """Schedule self-replacement of the running ShareMouse.exe and relaunch it.
+
+    Uses PowerShell -EncodedCommand (UTF-16LE) so Korean/Unicode folder paths
+    never suffer from cmd.exe CP949 encoding corruption, waits for both the
+    Python child and PyInstaller --onefile parent bootloader to release the exe
+    lock, and clears inherited PyInstaller environment variables before relaunch.
+    """
     if not is_frozen_exe():
         return False
+
+    import base64
 
     current_exe = Path(sys.executable).resolve()
     staged_exe = current_exe.with_suffix(".exe.new")
@@ -132,38 +140,81 @@ def apply_windows_exe_update(downloaded_exe: Path) -> bool:
         pass
 
     pid = os.getpid()
-    bat_path = Path(tempfile.gettempdir()) / "sharemouse_self_update.bat"
-    bat_content = (
-        "@echo off\r\n"
-        "setlocal\r\n"
-        f"set PID={pid}\r\n"
-        f'set "SRC={staged_exe}"\r\n'
-        f'set "DST={current_exe}"\r\n'
-        ":waitloop\r\n"
-        'tasklist /FI "PID eq %PID%" 2>NUL | find /I "%PID%" >NUL\r\n'
-        "if not errorlevel 1 (\r\n"
-        "    timeout /t 1 /nobreak >NUL\r\n"
-        "    goto waitloop\r\n"
-        ")\r\n"
-        "set RETRIES=0\r\n"
-        ":moveloop\r\n"
-        'move /Y "%SRC%" "%DST%" >NUL 2>&1\r\n'
-        "if errorlevel 1 (\r\n"
-        "    set /a RETRIES+=1\r\n"
-        "    if %RETRIES% LSS 15 (\r\n"
-        "        timeout /t 1 /nobreak >NUL\r\n"
-        "        goto moveloop\r\n"
-        "    )\r\n"
-        "    exit /b 1\r\n"
-        ")\r\n"
-        'start "" "%DST%"\r\n'
-        '(goto) 2>nul & del "%~f0"\r\n'
-    )
-    bat_path.write_text(bat_content, encoding="utf-8")
+    ppid = os.getppid() if hasattr(os, "getppid") else 0
+    log_path = Path(tempfile.gettempdir()) / "sharemouse_update.log"
 
+    def ps_escape(val: str) -> str:
+        return val.replace("'", "''")
+
+    ps_script = f"""
+$ErrorActionPreference = 'SilentlyContinue'
+$src = '{ps_escape(str(staged_exe))}'
+$dst = '{ps_escape(str(current_exe))}'
+$log = '{ps_escape(str(log_path))}'
+$exeName = '{ps_escape(current_exe.stem)}'
+$pids = @({pid}, {ppid}) | Where-Object {{ $_ -gt 0 }}
+
+# Wait up to 15s for the current process (and PyInstaller parent with same name) to exit
+for ($i = 0; $i -lt 30; $i++) {{
+    $alive = $false
+    foreach ($p in $pids) {{
+        $proc = Get-Process -Id $p -ErrorAction SilentlyContinue
+        if ($proc -and ($p -eq {pid} -or $proc.ProcessName -eq $exeName)) {{
+            $alive = $true
+        }}
+    }}
+    if (-not $alive) {{ break }}
+    Start-Sleep -Milliseconds 500
+}}
+
+# Replace ShareMouse.exe with retry (antivirus / bootloader may briefly hold a lock)
+$replaced = $false
+for ($i = 0; $i -lt 40; $i++) {{
+    try {{
+        if (Test-Path -LiteralPath $src) {{
+            Move-Item -LiteralPath $src -Destination $dst -Force -ErrorAction Stop
+            $replaced = $true
+            break
+        }}
+    }} catch {{
+        Start-Sleep -Milliseconds 500
+    }}
+}}
+
+if (-not $replaced) {{
+    "Failed to replace $dst from $src at $(Get-Date)" | Out-File -FilePath $log -Encoding utf8
+    exit 1
+}}
+
+# Clear PyInstaller onefile env vars so the new exe unpacks its own bundle
+foreach ($k in @('_MEIPASS2', '_PYI_APPLICATION_HOME_DIR', '_PYI_ARCHIVE_FILE', '_PYI_PARENT_PROCESS_LEVEL', '_PYI_SPLASH_IPC')) {{
+    Remove-Item "Env:$k" -ErrorAction SilentlyContinue
+}}
+
+Start-Sleep -Milliseconds 300
+Start-Process -FilePath $dst -WorkingDirectory (Split-Path -Parent $dst)
+"""
+
+    encoded = base64.b64encode(ps_script.encode("utf-16le")).decode("ascii")
+    clean_env = {
+        k: v
+        for k, v in os.environ.items()
+        if not k.startswith(("_MEIPASS", "_PYI_"))
+    }
     creation_flags = getattr(subprocess, "CREATE_NO_WINDOW", 0) | getattr(subprocess, "DETACHED_PROCESS", 0)
     subprocess.Popen(
-        ["cmd.exe", "/c", str(bat_path)],
+        [
+            "powershell.exe",
+            "-NoProfile",
+            "-NonInteractive",
+            "-ExecutionPolicy",
+            "Bypass",
+            "-WindowStyle",
+            "Hidden",
+            "-EncodedCommand",
+            encoded,
+        ],
+        env=clean_env,
         creationflags=creation_flags,
         close_fds=True,
     )
