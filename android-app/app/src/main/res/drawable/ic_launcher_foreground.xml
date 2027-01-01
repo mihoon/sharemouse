@@ -1,0 +1,37 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+
+    <!-- Wi-Fi Direct signal waves (top-right inside safe zone) -->
+    <path
+        android:pathData="M56,28 A22,22 0 0,1 78,50"
+        android:strokeColor="#A5F3FC"
+        android:strokeLineCap="round"
+        android:strokeWidth="3.2" />
+    <path
+        android:pathData="M56,35 A15,15 0 0,1 71,50"
+        android:strokeColor="#CFFAFE"
+        android:strokeLineCap="round"
+        android:strokeWidth="3.2" />
+    <path
+        android:pathData="M56,42 A8,8 0 0,1 64,50"
+        android:strokeColor="#FFFFFF"
+        android:strokeLineCap="round"
+        android:strokeWidth="3.2" />
+
+    <!-- Subtle drop shadow behind mouse cursor -->
+    <path
+        android:fillColor="#440F172A"
+        android:pathData="M34,33 L34,76 L45.5,64.5 L55.5,83 L62.5,79 L52.5,60.5 L69,60.5 Z" />
+
+    <!-- Crisp white mouse cursor arrow -->
+    <path
+        android:fillColor="#FFFFFF"
+        android:pathData="M32,31 L32,74 L43.5,62.5 L53.5,81 L60.5,77 L50.5,58.5 L67,58.5 Z"
+        android:strokeColor="#0F172A"
+        android:strokeLineJoin="round"
+        android:strokeWidth="1.6" />
+</vector>
