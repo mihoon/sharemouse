@@ -395,6 +395,15 @@ class ShareMouseConnectionService : Service() {
                                 "file_start" -> handleFileStart(obj)
                                 "file_chunk" -> handleFileChunk(obj)
                                 "file_end" -> handleFileEnd(obj)
+                                "mode" -> {
+                                    if (obj.optBoolean("active", false) &&
+                                        ShareMouseEventBus.activeAccessibilityService == null
+                                    ) {
+                                        ShareMouseEventBus.log("[경고] 접근성 서비스가 꺼져 있어 마우스 커서를 표시할 수 없습니다. '접근성 설정 열기'에서 켜주세요.")
+                                        showToast("⚠️ 접근성 서비스가 꺼져 있어 커서가 보이지 않습니다. 설정에서 ShareMouse 접근성을 켜주세요.")
+                                    }
+                                    ShareMouseEventBus.incomingMessages.tryEmit(obj)
+                                }
                                 else -> {
                                     ShareMouseEventBus.incomingMessages.tryEmit(obj)
                                 }

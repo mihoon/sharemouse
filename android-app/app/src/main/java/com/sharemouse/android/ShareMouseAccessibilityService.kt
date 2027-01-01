@@ -220,6 +220,10 @@ class ShareMouseAccessibilityService : AccessibilityService() {
                     }
                     wakeScreenIfNeeded()
                     switchToShareMouseIme()
+                    if (cursorView == null) {
+                        setupOverlay()
+                    }
+                    cursorView?.visibility = View.VISIBLE
                 } else {
                     ClipboardSyncManager.syncFromAndroid(ShareMouseEventBus.activeImeService ?: this, force = false)
                     restorePreviousIme()
@@ -467,9 +471,7 @@ class ShareMouseAccessibilityService : AccessibilityService() {
         val view = cursorView
         val shouldTemporarilyHide = view != null && controlActive && view.visibility == View.VISIBLE
         val restoreCursor = {
-            if (controlActive) {
-                cursorView?.visibility = View.VISIBLE
-            }
+            cursorView?.visibility = View.VISIBLE
         }
 
         val doDispatch = {
