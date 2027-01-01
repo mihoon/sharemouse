@@ -8,6 +8,7 @@ import android.content.Context
 import android.content.res.Configuration
 import android.graphics.Path
 import android.graphics.PixelFormat
+import android.graphics.Rect
 import android.os.Build
 import android.os.Bundle
 import android.os.Handler
@@ -522,7 +523,98 @@ class ShareMouseAccessibilityService : AccessibilityService() {
         view.visibility = View.VISIBLE
     }
 
+    private fun isProtectedSystemUiPackage(pkg: String): Boolean {
+        val lower = pkg.lowercase()
+        return lower.contains("documentsui") ||
+            lower.contains("packageinstaller") ||
+            lower.contains("permissioncontroller") ||
+            lower.contains("myfiles")
+    }
+
+    private fun findTopWindowAt(x: Int, y: Int): Pair<String, AccessibilityNodeInfo>? {
+        val rect = Rect()
+        val sortedWindows = try {
+            windows.sortedByDescending { it.layer }
+        } catch (_: Exception) {
+            emptyList()
+        }
+        for (win in sortedWindows) {
+            val root = win.root ?: continue
+            val pkg = root.packageName?.toString().orEmpty()
+            if (pkg == packageName) continue
+            root.getBoundsInScreen(rect)
+            if (rect.contains(x, y)) {
+                return pkg to root
+            }
+        }
+        val activeRoot = rootInActiveWindow ?: return null
+        val pkg = activeRoot.packageName?.toString().orEmpty()
+        return pkg to activeRoot
+    }
+
+    private fun findBestClickableNode(
+        root: AccessibilityNodeInfo,
+        x: Int,
+        y: Int,
+        wantLongClick: Boolean
+    ): AccessibilityNodeInfo? {
+        val rect = Rect()
+        var bestNode: AccessibilityNodeInfo? = null
+        var bestArea = Long.MAX_VALUE
+
+        fun dfs(node: AccessibilityNodeInfo) {
+            if (!node.isVisibleToUser) return
+            node.getBoundsInScreen(rect)
+            if (!rect.contains(x, y)) return
+
+            val matches = if (wantLongClick) {
+                node.isLongClickable || node.actionList.any { it.id == AccessibilityNodeInfo.ACTION_LONG_CLICK }
+            } else {
+                node.isClickable || node.actionList.any { it.id == AccessibilityNodeInfo.ACTION_CLICK }
+            }
+            if (matches && node.isEnabled) {
+                val area = rect.width().toLong() * rect.height().toLong()
+                if (area > 0L && area <= bestArea) {
+                    bestArea = area
+                    bestNode = node
+                }
+            }
+            for (i in 0 until node.childCount) {
+                val child = node.getChild(i) ?: continue
+                dfs(child)
+            }
+        }
+
+        dfs(root)
+        return bestNode
+    }
+
+    /**
+     * System file pickers (DocumentsUI), package installers, and permission dialogs
+     * reject synthetic MotionEvents when any accessibility overlay exists. Invoking
+     * AccessibilityNodeInfo.ACTION_CLICK directly calls View.performClick() and
+     * bypasses SurfaceFlinger tapjacking filters completely.
+     */
+    private fun tryDirectNodeClick(x: Float, y: Float, isLongPress: Boolean): Boolean {
+        val xi = x.toInt()
+        val yi = y.toInt()
+        val (pkg, root) = findTopWindowAt(xi, yi) ?: return false
+        if (!isProtectedSystemUiPackage(pkg)) return false
+        val target = findBestClickableNode(root, xi, yi, isLongPress) ?: return false
+        val action = if (isLongPress) {
+            AccessibilityNodeInfo.ACTION_LONG_CLICK
+        } else {
+            AccessibilityNodeInfo.ACTION_CLICK
+        }
+        return target.performAction(action)
+    }
+
     private fun performTap(x: Float, y: Float, durationMs: Long) {
+        val isLongPress = durationMs >= 400L
+        if (tryDirectNodeClick(x, y, isLongPress)) {
+            return
+        }
+
         val view = cursorView
         val shouldTemporarilyHide = view != null && controlActive
 
