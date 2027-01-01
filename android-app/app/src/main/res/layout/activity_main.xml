@@ -264,6 +264,14 @@
                 android:text="업데이트 확인" />
         </LinearLayout>
 
+        <com.google.android.material.button.MaterialButton
+            android:id="@+id/btnPickFilesToPc"
+            style="@style/Widget.Material3.Button.OutlinedButton"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginBottom="12dp"
+            android:text="📁 파일/APK 선택 → PC 클립보드로 복사 (Ctrl+V)" />
+
         <!-- Log -->
         <TextView
             android:layout_width="wrap_content"

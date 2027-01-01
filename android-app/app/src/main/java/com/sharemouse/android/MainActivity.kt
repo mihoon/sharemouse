@@ -42,6 +42,14 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
+    private val pickFilesLauncher = registerForActivityResult(
+        ActivityResultContracts.OpenMultipleDocuments()
+    ) { uris ->
+        if (!uris.isNullOrEmpty()) {
+            ClipboardSyncManager.sendSharedUrisToPc(applicationContext, uris)
+        }
+    }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         setContentView(R.layout.activity_main)
@@ -129,6 +137,10 @@ class MainActivity : AppCompatActivity() {
 
         findViewById<Button>(R.id.btnCheckUpdate).setOnClickListener {
             AutoUpdater.checkForUpdate(this, silentIfUpToDate = false)
+        }
+
+        findViewById<Button>(R.id.btnPickFilesToPc).setOnClickListener {
+            pickFilesLauncher.launch(arrayOf("*/*"))
         }
 
         observeBus()

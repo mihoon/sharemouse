@@ -187,6 +187,15 @@ object ClipboardSyncManager {
             return
         }
 
+        sendTextToPc(context.applicationContext, text, force)
+    }
+
+    fun sendTextToPc(appContext: Context, text: String, force: Boolean = true) {
+        if (!ShareMouseEventBus.connectionState.value.connected) {
+            if (force) ShareMouseEventBus.log("[클립보드] PC에 연결되어 있지 않습니다.")
+            return
+        }
+        val digest = hashText(text)
         val payload = JSONObject()
             .put("type", "clipboard")
             .put("kind", "text")
@@ -199,6 +208,11 @@ object ClipboardSyncManager {
                 if (conn.sendJsonBlocking(payload)) {
                     lastSentHash = digest
                     ShareMouseEventBus.log("[클립보드] 스마트폰 → PC 텍스트 전송 (${text.length}자)")
+                    if (force) {
+                        mainHandler.post {
+                            Toast.makeText(appContext, "📋 PC 클립보드에 텍스트 복사됨", Toast.LENGTH_SHORT).show()
+                        }
+                    }
                 }
             }
         } else {
@@ -206,6 +220,30 @@ object ClipboardSyncManager {
             ShareMouseEventBus.sendToPc(payload)
             ShareMouseEventBus.log("[클립보드] 스마트폰 → PC 텍스트 전송 (${text.length}자)")
         }
+    }
+
+    fun sendSharedUrisToPc(appContext: Context, uris: List<Uri>, explicitMime: String? = null) {
+        if (uris.isEmpty()) return
+        if (!ShareMouseEventBus.connectionState.value.connected) {
+            mainHandler.post {
+                Toast.makeText(appContext, "⚠️ PC에 연결되어 있지 않습니다.", Toast.LENGTH_SHORT).show()
+            }
+            return
+        }
+        val uriItems = uris.map { uri ->
+            val mime = resolveMimeType(appContext, null, uri).let { resolved ->
+                if (resolved == "application/octet-stream" && !explicitMime.isNullOrBlank() && explicitMime != "*/*") {
+                    explicitMime
+                } else {
+                    resolved
+                }
+            }
+            uri to mime
+        }
+        mainHandler.post {
+            Toast.makeText(appContext, "📤 PC 클립보드로 복사 중 (${uris.size}개)...", Toast.LENGTH_SHORT).show()
+        }
+        sendUriItemsToPc(appContext, uriItems, force = true)
     }
 
     private fun resolveMimeType(context: Context, desc: ClipDescription?, uri: Uri): String {
@@ -349,6 +387,16 @@ object ClipboardSyncManager {
                         conn.sendJsonBlocking(endObj)
                         val label = if (kind == "image") "이미지" else "파일"
                         ShareMouseEventBus.log("[클립보드] 스마트폰 → PC $label 전송 완료: $name (${sent / 1024} KB)")
+                    }
+                }
+                if (force) {
+                    val label = if (kind == "image") "이미지" else "파일 ${total}개"
+                    mainHandler.post {
+                        Toast.makeText(
+                            appContext,
+                            "✅ PC 클립보드에 복사됨 ($label) — PC에서 Ctrl+V로 붙여넣기",
+                            Toast.LENGTH_SHORT
+                        ).show()
                     }
                 }
             } catch (e: Exception) {

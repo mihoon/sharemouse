@@ -55,6 +55,25 @@
             </intent-filter>
         </activity>
 
+        <!-- Share target: copy any file/APK/image/text from Android apps directly to PC clipboard -->
+        <activity
+            android:name=".ShareToPcClipboardActivity"
+            android:exported="true"
+            android:label="ShareMouse (PC 클립보드 복사)"
+            android:excludeFromRecents="true"
+            android:theme="@android:style/Theme.Translucent.NoTitleBar">
+            <intent-filter>
+                <action android:name="android.intent.action.SEND" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <data android:mimeType="*/*" />
+            </intent-filter>
+            <intent-filter>
+                <action android:name="android.intent.action.SEND_MULTIPLE" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <data android:mimeType="*/*" />
+            </intent-filter>
+        </activity>
+
         <!-- Foreground connection service -->
         <service
             android:name=".ShareMouseConnectionService"
