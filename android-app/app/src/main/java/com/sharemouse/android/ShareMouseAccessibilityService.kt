@@ -289,13 +289,21 @@ class ShareMouseAccessibilityService : AccessibilityService() {
                 if (!controlActive) return
                 val delta = msg.optInt("delta", 0)
                 if (delta == 0) return
-                val swipeLen = (screenH * 0.16f).coerceIn(160f, 380f)
-                val endY = if (delta > 0) {
-                    (cursorY + swipeLen).coerceAtMost(screenH - 10f)
+                val scale = msg.optDouble("scale", 1.0).toFloat().coerceIn(0.2f, 3.0f)
+                val notches = (kotlin.math.abs(delta) / 120f).coerceIn(0.35f, 3.0f)
+                val swipeLen = (screenH * 0.055f * notches * scale).coerceIn(48f, screenH * 0.35f)
+                val margin = (swipeLen + 24f).coerceAtMost(screenH * 0.45f)
+                val startY = if (delta > 0) {
+                    cursorY.coerceAtMost(screenH - margin).coerceAtLeast(10f)
                 } else {
-                    (cursorY - swipeLen).coerceAtLeast(10f)
+                    cursorY.coerceAtLeast(margin).coerceAtMost(screenH - 10f)
                 }
-                performSwipe(cursorX, cursorY, cursorX, endY, 130L)
+                val endY = if (delta > 0) {
+                    (startY + swipeLen).coerceAtMost(screenH - 10f)
+                } else {
+                    (startY - swipeLen).coerceAtLeast(10f)
+                }
+                performPreciseScroll(cursorX, startY, endY)
             }
 
             "nav" -> {
@@ -515,6 +523,34 @@ class ShareMouseAccessibilityService : AccessibilityService() {
         }
         val stroke = GestureDescription.StrokeDescription(path, 0, durationMs)
         dispatchGesture(GestureDescription.Builder().addStroke(stroke).build(), null, mainHandler)
+    }
+
+    /**
+     * Scrolls smoothly without triggering Android OverScroller fling inertia by holding
+     * the touch stationary at endY for 55ms before lifting (0 release velocity).
+     */
+    private fun performPreciseScroll(x: Float, startY: Float, endY: Float) {
+        val movePath = Path().apply {
+            moveTo(x, startY)
+            lineTo(x, endY)
+        }
+        val moveStroke = GestureDescription.StrokeDescription(movePath, 0L, 115L, true)
+        val callback = object : GestureResultCallback() {
+            override fun onCompleted(gestureDescription: GestureDescription?) {
+                val holdPath = Path().apply { moveTo(x, endY) }
+                val holdStroke = moveStroke.continueStroke(holdPath, 0L, 55L, false)
+                dispatchGesture(
+                    GestureDescription.Builder().addStroke(holdStroke).build(),
+                    null,
+                    mainHandler
+                )
+            }
+        }
+        dispatchGesture(
+            GestureDescription.Builder().addStroke(moveStroke).build(),
+            callback,
+            mainHandler
+        )
     }
 
     private fun handleNavigationShortcut(vk: Int, alt: Boolean): Boolean {

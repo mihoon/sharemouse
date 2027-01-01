@@ -235,7 +235,8 @@ public final class AgentMain {
                 if (!controlActive) return;
                 int delta = msg.optInt("delta", 0);
                 if (delta != 0) {
-                    float vscroll = delta > 0 ? 1.5f : -1.5f;
+                    float scale = clamp((float) msg.optDouble("scale", 1.0), 0.2f, 3.0f);
+                    float vscroll = (delta / 120f) * 0.7f * scale;
                     injectMouseMotion(MotionEvent.ACTION_SCROLL, 0, vscroll);
                 }
                 break;

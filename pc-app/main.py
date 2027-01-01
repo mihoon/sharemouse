@@ -365,6 +365,17 @@ class ShareMouseWindow(QMainWindow):
         sens_row.addWidget(self.lbl_sens)
         ctrl_layout.addLayout(sens_row)
 
+        wheel_row = QHBoxLayout()
+        wheel_row.addWidget(QLabel("휠 스크롤 감도:"))
+        self.slider_wheel = QSlider(Qt.Orientation.Horizontal)
+        self.slider_wheel.setRange(3, 25)
+        self.slider_wheel.setValue(10)
+        self.lbl_wheel = QLabel("1.0x")
+        self.slider_wheel.valueChanged.connect(self._on_wheel_sens_changed)
+        wheel_row.addWidget(self.slider_wheel)
+        wheel_row.addWidget(self.lbl_wheel)
+        ctrl_layout.addLayout(wheel_row)
+
         self.chk_auto_clip = QCheckBox("양방향 클립보드 자동 동기화 (텍스트 · 이미지 · 파일 복사/붙여넣기)")
         self.chk_auto_clip.setChecked(True)
         self.chk_auto_clip.toggled.connect(self._on_auto_clip_toggled)
@@ -536,6 +547,11 @@ class ShareMouseWindow(QMainWindow):
             self.slider_sens.setValue(saved_sens)
             self._on_sens_changed(saved_sens)
 
+            saved_wheel = int(self._settings.value("wheel_sensitivity", 10))
+            saved_wheel = max(3, min(25, saved_wheel))
+            self.slider_wheel.setValue(saved_wheel)
+            self._on_wheel_sens_changed(saved_wheel)
+
             saved_edge = str(self._settings.value("edge", "right"))
             matched = False
             for btn in self.edge_group.buttons():
@@ -584,6 +600,14 @@ class ShareMouseWindow(QMainWindow):
         self.hook.set_sensitivity(sens)
         if not self._loading_settings:
             self._settings.setValue("sensitivity", int(value))
+            self._settings.sync()
+
+    def _on_wheel_sens_changed(self, value: int) -> None:
+        sens = value / 10.0
+        self.lbl_wheel.setText(f"{sens:.1f}x")
+        self.hook.set_wheel_sensitivity(sens)
+        if not self._loading_settings:
+            self._settings.setValue("wheel_sensitivity", int(value))
             self._settings.sync()
 
     def _handle_hook_event(self, event: dict[str, Any]) -> None:
