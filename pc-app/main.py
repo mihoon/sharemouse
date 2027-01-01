@@ -793,17 +793,9 @@ class ShareMouseWindow(QMainWindow):
         if self._force_quit:
             event.accept()
             return
-        # Minimize to system tray when clicking the window X button
+        # Silently minimize to system tray when clicking the window X button
         event.ignore()
         self.hide()
-        if not self._tray_notified:
-            self._tray_notified = True
-            self.tray.showMessage(
-                "ShareMouse",
-                "트레이로 최소화되었습니다. 완전히 종료하려면 트레이 아이콘을 우클릭 후 '종료'를 누르세요.",
-                QSystemTrayIcon.MessageIcon.Information,
-                2500,
-            )
 
 
 def main() -> int:
@@ -817,10 +809,12 @@ def main() -> int:
         pass
 
     app = QApplication(sys.argv)
+    app.setQuitOnLastWindowClosed(False)
     app.setStyleSheet(DARK_QSS)
     win = ShareMouseWindow()
     QTimer.singleShot(2500, cleanup_old_exe)
-    win.show()
+    # Start directly in the system tray (click tray icon to open window)
+    _ = win
     return app.exec()
 
 
