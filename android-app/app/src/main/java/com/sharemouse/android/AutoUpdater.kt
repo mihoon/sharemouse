@@ -1,9 +1,13 @@
 package com.sharemouse.android
 
 import android.app.Activity
+import android.content.ContentValues
+import android.content.Context
 import android.content.Intent
 import android.net.Uri
 import android.os.Build
+import android.os.Environment
+import android.provider.MediaStore
 import android.provider.Settings
 import android.widget.Toast
 import androidx.appcompat.app.AlertDialog
@@ -15,6 +19,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import org.json.JSONObject
 import java.io.File
+import java.io.FileInputStream
 import java.io.FileOutputStream
 import java.net.HttpURLConnection
 import java.net.URL
@@ -204,9 +209,13 @@ object AutoUpdater {
                     conn.disconnect()
                 }
 
+                saveCopyToDownloads(activity.applicationContext, apkFile, "ShareMouse-${release.version}.apk")
+
                 withContext(Dispatchers.Main) {
                     if (activity.isFinishing || activity.isDestroyed) return@withContext
-                    ShareMouseEventBus.log("[업데이트] 다운로드 완료 — 설치 화면 실행")
+                    ShareMouseEventBus.log(
+                        "[업데이트] 다운로드 완료 (Download/ShareMouse/ShareMouse-${release.version}.apk) — 설치 화면 실행"
+                    )
                     val uri = FileProvider.getUriForFile(
                         activity,
                         "${activity.packageName}.fileprovider",
@@ -227,6 +236,35 @@ object AutoUpdater {
                     }
                 }
             }
+        }
+    }
+
+    private fun saveCopyToDownloads(context: Context, srcFile: File, fileName: String) {
+        try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                val values = ContentValues().apply {
+                    put(MediaStore.MediaColumns.DISPLAY_NAME, fileName)
+                    put(MediaStore.MediaColumns.MIME_TYPE, "application/vnd.android.package-archive")
+                    put(MediaStore.MediaColumns.RELATIVE_PATH, "${Environment.DIRECTORY_DOWNLOADS}/ShareMouse")
+                    put(MediaStore.MediaColumns.IS_PENDING, 1)
+                }
+                val uri = context.contentResolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values)
+                    ?: return
+                context.contentResolver.openOutputStream(uri)?.use { os ->
+                    FileInputStream(srcFile).use { it.copyTo(os) }
+                }
+                val done = ContentValues().apply { put(MediaStore.MediaColumns.IS_PENDING, 0) }
+                context.contentResolver.update(uri, done, null, null)
+            } else {
+                @Suppress("DEPRECATION")
+                val dir = File(
+                    Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS),
+                    "ShareMouse"
+                )
+                dir.mkdirs()
+                srcFile.copyTo(File(dir, fileName), overwrite = true)
+            }
+        } catch (_: Exception) {
         }
     }
 }
