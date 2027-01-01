@@ -118,102 +118,77 @@ def is_frozen_exe() -> bool:
     return bool(getattr(sys, "frozen", False))
 
 
-def apply_windows_exe_update(downloaded_exe: Path) -> bool:
-    """Schedule self-replacement of the running ShareMouse.exe and relaunch it.
+def cleanup_old_exe() -> None:
+    """Remove leftover .exe.old backup files created during a previous self-update."""
+    if not is_frozen_exe():
+        return
+    try:
+        current_exe = Path(sys.executable).resolve()
+        parent = current_exe.parent
+        for candidate in (
+            current_exe.with_suffix(".exe.old"),
+            current_exe.with_suffix(".exe.new"),
+            *parent.glob(f"{current_exe.stem}.old.*.exe"),
+        ):
+            if candidate.exists() and candidate != current_exe:
+                try:
+                    candidate.unlink()
+                except OSError:
+                    pass
+    except Exception:
+        pass
 
-    Uses PowerShell -EncodedCommand (UTF-16LE) so Korean/Unicode folder paths
-    never suffer from cmd.exe CP949 encoding corruption, waits for both the
-    Python child and PyInstaller --onefile parent bootloader to release the exe
-    lock, and clears inherited PyInstaller environment variables before relaunch.
+
+def apply_windows_exe_update(downloaded_exe: Path) -> bool:
+    """Atomically replace the running ShareMouse.exe and relaunch the new version.
+
+    Windows allows renaming a running .exe within the same directory even while
+    its image is mapped. Renaming current_exe -> .exe.old and copying the new
+    binary into current_exe avoids cmd.exe CP949 issues, PowerShell AMSI/Defender
+    blocks, and race conditions completely.
     """
     if not is_frozen_exe():
         return False
 
-    import base64
-
     current_exe = Path(sys.executable).resolve()
-    staged_exe = current_exe.with_suffix(".exe.new")
-    shutil.copy2(downloaded_exe, staged_exe)
+    old_exe = current_exe.with_suffix(".exe.old")
+
+    # Remove previous backup if present; fall back to a PID-suffixed name if locked
+    if old_exe.exists():
+        try:
+            old_exe.unlink()
+        except OSError:
+            old_exe = current_exe.with_name(f"{current_exe.stem}.old.{os.getpid()}.exe")
+
+    # 1. Rename currently running exe out of the way (permitted on Windows)
+    current_exe.rename(old_exe)
+
+    # 2. Place the newly downloaded exe at the original path (rollback on failure)
+    try:
+        shutil.copy2(downloaded_exe, current_exe)
+    except Exception:
+        try:
+            if not current_exe.exists() and old_exe.exists():
+                old_exe.rename(current_exe)
+        except Exception:
+            pass
+        raise
+
     try:
         downloaded_exe.unlink(missing_ok=True)
     except Exception:
         pass
 
-    pid = os.getpid()
-    ppid = os.getppid() if hasattr(os, "getppid") else 0
-    log_path = Path(tempfile.gettempdir()) / "sharemouse_update.log"
-
-    def ps_escape(val: str) -> str:
-        return val.replace("'", "''")
-
-    ps_script = f"""
-$ErrorActionPreference = 'SilentlyContinue'
-$src = '{ps_escape(str(staged_exe))}'
-$dst = '{ps_escape(str(current_exe))}'
-$log = '{ps_escape(str(log_path))}'
-$exeName = '{ps_escape(current_exe.stem)}'
-$pids = @({pid}, {ppid}) | Where-Object {{ $_ -gt 0 }}
-
-# Wait up to 15s for the current process (and PyInstaller parent with same name) to exit
-for ($i = 0; $i -lt 30; $i++) {{
-    $alive = $false
-    foreach ($p in $pids) {{
-        $proc = Get-Process -Id $p -ErrorAction SilentlyContinue
-        if ($proc -and ($p -eq {pid} -or $proc.ProcessName -eq $exeName)) {{
-            $alive = $true
-        }}
-    }}
-    if (-not $alive) {{ break }}
-    Start-Sleep -Milliseconds 500
-}}
-
-# Replace ShareMouse.exe with retry (antivirus / bootloader may briefly hold a lock)
-$replaced = $false
-for ($i = 0; $i -lt 40; $i++) {{
-    try {{
-        if (Test-Path -LiteralPath $src) {{
-            Move-Item -LiteralPath $src -Destination $dst -Force -ErrorAction Stop
-            $replaced = $true
-            break
-        }}
-    }} catch {{
-        Start-Sleep -Milliseconds 500
-    }}
-}}
-
-if (-not $replaced) {{
-    "Failed to replace $dst from $src at $(Get-Date)" | Out-File -FilePath $log -Encoding utf8
-    exit 1
-}}
-
-# Clear PyInstaller onefile env vars so the new exe unpacks its own bundle
-foreach ($k in @('_MEIPASS2', '_PYI_APPLICATION_HOME_DIR', '_PYI_ARCHIVE_FILE', '_PYI_PARENT_PROCESS_LEVEL', '_PYI_SPLASH_IPC')) {{
-    Remove-Item "Env:$k" -ErrorAction SilentlyContinue
-}}
-
-Start-Sleep -Milliseconds 300
-Start-Process -FilePath $dst -WorkingDirectory (Split-Path -Parent $dst)
-"""
-
-    encoded = base64.b64encode(ps_script.encode("utf-16le")).decode("ascii")
+    # 3. Relaunch the new ShareMouse.exe with a clean environment (strip PyInstaller vars)
     clean_env = {
         k: v
         for k, v in os.environ.items()
         if not k.startswith(("_MEIPASS", "_PYI_"))
     }
-    creation_flags = getattr(subprocess, "CREATE_NO_WINDOW", 0) | getattr(subprocess, "DETACHED_PROCESS", 0)
+    creation_flags = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
     subprocess.Popen(
-        [
-            "powershell.exe",
-            "-NoProfile",
-            "-NonInteractive",
-            "-ExecutionPolicy",
-            "Bypass",
-            "-WindowStyle",
-            "Hidden",
-            "-EncodedCommand",
-            encoded,
-        ],
+        [str(current_exe)],
+        cwd=str(current_exe.parent),
         env=clean_env,
         creationflags=creation_flags,
         close_fds=True,

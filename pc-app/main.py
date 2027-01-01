@@ -49,6 +49,7 @@ from updater import (
     ReleaseInfo,
     apply_windows_exe_update,
     check_latest_release,
+    cleanup_old_exe,
     download_file,
     is_frozen_exe,
     try_git_pull_update,
@@ -763,7 +764,10 @@ class ShareMouseWindow(QMainWindow):
                 self.signals.log_msg.emit(f"[업데이트] {release.tag_name} ShareMouse.exe 다운로드 중...")
                 tmp_exe = Path(tempfile.gettempdir()) / f"ShareMouse_{release.version}.exe"
                 download_file(release.exe_url, tmp_exe)
-                self.signals.log_msg.emit("[업데이트] 다운로드 완료 — 앱을 재시작하여 업데이트를 적용합니다...")
+                self.signals.log_msg.emit("[업데이트] 다운로드 완료 — 새 버전으로 교체 후 재실행합니다...")
+                # Release TCP/UDP ports and input hooks before launching the new executable
+                self.hook.stop()
+                self.server.stop()
                 if apply_windows_exe_update(tmp_exe):
                     self.signals.quit_requested.emit()
                 else:
@@ -802,6 +806,7 @@ class ShareMouseWindow(QMainWindow):
 
 
 def main() -> int:
+    cleanup_old_exe()
     # Boost process priority slightly so background media playback doesn't starve the mouse hook
     try:
         ABOVE_NORMAL_PRIORITY_CLASS = 0x00008000
@@ -813,6 +818,7 @@ def main() -> int:
     app = QApplication(sys.argv)
     app.setStyleSheet(DARK_QSS)
     win = ShareMouseWindow()
+    QTimer.singleShot(2500, cleanup_old_exe)
     win.show()
     return app.exec()
 
