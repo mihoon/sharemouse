@@ -41,6 +41,8 @@ class ShareMouseAccessibilityService : AccessibilityService() {
 
     private var windowManager: WindowManager? = null
     private var cursorView: CursorOverlayView? = null
+    private var overlayParams: WindowManager.LayoutParams? = null
+    private var pendingRestoreRunnable: Runnable? = null
 
     private var screenW = 1080f
     private var screenH = 2400f
@@ -180,6 +182,7 @@ class ShareMouseAccessibilityService : AccessibilityService() {
         try {
             windowManager?.addView(view, params)
             cursorView = view
+            overlayParams = params
         } catch (e: Exception) {
             ShareMouseEventBus.log("[접근성] 커서 오버레이 생성 실패: ${e.message}")
         }
@@ -193,6 +196,7 @@ class ShareMouseAccessibilityService : AccessibilityService() {
             }
         }
         cursorView = null
+        overlayParams = null
     }
 
     private fun handleIncoming(msg: JSONObject) {
@@ -223,7 +227,7 @@ class ShareMouseAccessibilityService : AccessibilityService() {
                     if (cursorView == null) {
                         setupOverlay()
                     }
-                    cursorView?.visibility = View.VISIBLE
+                    restoreOverlayAfterTap()
                 } else {
                     ClipboardSyncManager.syncFromAndroid(ShareMouseEventBus.activeImeService ?: this, force = false)
                     restorePreviousIme()
@@ -480,11 +484,53 @@ class ShareMouseAccessibilityService : AccessibilityService() {
         }
     }
 
+    private fun hideOverlayForTap() {
+        pendingRestoreRunnable?.let { mainHandler.removeCallbacks(it) }
+        pendingRestoreRunnable = null
+        val view = cursorView ?: return
+        view.visibility = View.GONE
+        val params = overlayParams ?: return
+        if (params.width != 0 || params.height != 0 || params.alpha != 0f) {
+            params.width = 0
+            params.height = 0
+            params.alpha = 0f
+            try {
+                windowManager?.updateViewLayout(view, params)
+            } catch (_: Exception) {
+            }
+        }
+    }
+
+    private fun restoreOverlayAfterTap() {
+        pendingRestoreRunnable?.let { mainHandler.removeCallbacks(it) }
+        pendingRestoreRunnable = null
+        val view = cursorView ?: return
+        val params = overlayParams
+        if (params != null &&
+            (params.width != WindowManager.LayoutParams.MATCH_PARENT ||
+                params.height != WindowManager.LayoutParams.MATCH_PARENT ||
+                params.alpha != 1f)
+        ) {
+            params.width = WindowManager.LayoutParams.MATCH_PARENT
+            params.height = WindowManager.LayoutParams.MATCH_PARENT
+            params.alpha = 1f
+            try {
+                windowManager?.updateViewLayout(view, params)
+            } catch (_: Exception) {
+            }
+        }
+        view.visibility = View.VISIBLE
+    }
+
     private fun performTap(x: Float, y: Float, durationMs: Long) {
         val view = cursorView
-        val shouldTemporarilyHide = view != null && controlActive && view.visibility == View.VISIBLE
-        val restoreCursor = {
-            cursorView?.visibility = View.VISIBLE
+        val shouldTemporarilyHide = view != null && controlActive
+
+        val scheduleRestore = {
+            pendingRestoreRunnable?.let { mainHandler.removeCallbacks(it) }
+            val r = Runnable { restoreOverlayAfterTap() }
+            pendingRestoreRunnable = r
+            mainHandler.postDelayed(r, 35L)
         }
 
         val doDispatch = {
@@ -492,11 +538,11 @@ class ShareMouseAccessibilityService : AccessibilityService() {
             val stroke = GestureDescription.StrokeDescription(path, 0, durationMs)
             val callback = object : GestureResultCallback() {
                 override fun onCompleted(gestureDescription: GestureDescription?) {
-                    restoreCursor()
+                    scheduleRestore()
                 }
 
                 override fun onCancelled(gestureDescription: GestureDescription?) {
-                    restoreCursor()
+                    scheduleRestore()
                 }
             }
             val started = dispatchGesture(
@@ -505,17 +551,19 @@ class ShareMouseAccessibilityService : AccessibilityService() {
                 mainHandler
             )
             if (!started) {
-                restoreCursor()
+                restoreOverlayAfterTap()
             }
         }
 
         if (shouldTemporarilyHide) {
-            // Hide overlay window briefly so Android does not flag FLAG_WINDOW_IS_OBSCURED
-            // on system file pickers and dialogs.
-            view?.visibility = View.GONE
-            mainHandler.postDelayed({ doDispatch() }, 25L)
+            // Collapse overlay window (0x0, alpha=0, GONE) and wait ~3 VSync frames so
+            // SurfaceFlinger clears FLAG_WINDOW_IS_OBSCURED on Android system file pickers & dialogs.
+            hideOverlayForTap()
+            mainHandler.postDelayed({ doDispatch() }, 55L)
             // Safety fallback restore in case callback is delayed
-            mainHandler.postDelayed({ restoreCursor() }, durationMs + 180L)
+            val fallback = Runnable { restoreOverlayAfterTap() }
+            pendingRestoreRunnable = fallback
+            mainHandler.postDelayed(fallback, durationMs + 280L)
         } else {
             doDispatch()
         }
