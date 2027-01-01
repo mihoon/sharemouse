@@ -103,6 +103,52 @@ def create_app_icon(active: bool = False) -> QIcon:
     return QIcon(pix)
 
 
+AUTOSTART_REG_PATH = r"Software\Microsoft\Windows\CurrentVersion\Run"
+AUTOSTART_VALUE_NAME = "ShareMouse"
+
+
+def _autostart_command() -> str:
+    if getattr(sys, "frozen", False):
+        return f'"{Path(sys.executable).resolve()}"'
+    py_exe = Path(sys.executable).resolve()
+    pyw_exe = py_exe.with_name("pythonw.exe")
+    runner = pyw_exe if pyw_exe.is_file() else py_exe
+    return f'"{runner}" "{Path(__file__).resolve()}"'
+
+
+def is_windows_autostart_enabled() -> bool:
+    try:
+        import winreg
+
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, AUTOSTART_REG_PATH, 0, winreg.KEY_READ) as key:
+            val, _ = winreg.QueryValueEx(key, AUTOSTART_VALUE_NAME)
+            return bool(str(val).strip())
+    except Exception:
+        return False
+
+
+def set_windows_autostart(enabled: bool) -> tuple[bool, str]:
+    try:
+        import winreg
+
+        with winreg.OpenKey(
+            winreg.HKEY_CURRENT_USER,
+            AUTOSTART_REG_PATH,
+            0,
+            winreg.KEY_SET_VALUE,
+        ) as key:
+            if enabled:
+                winreg.SetValueEx(key, AUTOSTART_VALUE_NAME, 0, winreg.REG_SZ, _autostart_command())
+            else:
+                try:
+                    winreg.DeleteValue(key, AUTOSTART_VALUE_NAME)
+                except FileNotFoundError:
+                    pass
+        return True, ""
+    except Exception as exc:
+        return False, str(exc)
+
+
 class UiSignals(QObject):
     log_msg = pyqtSignal(str)
     wfd_state = pyqtSignal(object)
@@ -382,6 +428,10 @@ class ShareMouseWindow(QMainWindow):
         self.chk_auto_clip.toggled.connect(self._on_auto_clip_toggled)
         ctrl_layout.addWidget(self.chk_auto_clip)
 
+        self.chk_autostart = QCheckBox("Windows 부팅 시 자동 실행 (트레이로 시작)")
+        self.chk_autostart.toggled.connect(self._on_autostart_toggled)
+        ctrl_layout.addWidget(self.chk_autostart)
+
         hint = QLabel(
             "💡 전환: Ctrl+Alt+S (복귀: Esc×2) | 📋 PC↔폰 어디서든 복사한 텍스트·이미지·파일을 Ctrl+V로 바로 붙여넣기 | 📁 탐색기 파일을 가장자리(또는 이 창)로 드래그하면 폰(Download/ShareMouse)으로 복사됩니다."
         )
@@ -572,8 +622,29 @@ class ShareMouseWindow(QMainWindow):
             auto_clip = str(auto_clip_val).lower() not in ("false", "0", "no")
             self.chk_auto_clip.setChecked(auto_clip)
             self.clipboard_sync.set_auto_sync_enabled(auto_clip)
+
+            autostart_on = is_windows_autostart_enabled()
+            self.chk_autostart.setChecked(autostart_on)
+            if autostart_on:
+                # Keep registered exe path up to date if ShareMouse.exe was moved
+                set_windows_autostart(True)
         finally:
             self._loading_settings = False
+
+    def _on_autostart_toggled(self, checked: bool) -> None:
+        if self._loading_settings:
+            return
+        ok, err = set_windows_autostart(checked)
+        if ok:
+            state_str = "켜짐 (다음 부팅 시 트레이로 자동 실행)" if checked else "꺼짐"
+            self._append_log(f"Windows 부팅 시 자동 실행: {state_str}")
+        else:
+            self._append_log(f"부팅 시 자동 실행 설정 실패: {err}")
+            self._loading_settings = True
+            try:
+                self.chk_autostart.setChecked(not checked)
+            finally:
+                self._loading_settings = False
 
     def _on_auto_clip_toggled(self, checked: bool) -> None:
         self.clipboard_sync.set_auto_sync_enabled(checked)
