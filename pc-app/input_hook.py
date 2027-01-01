@@ -159,7 +159,7 @@ class InputHookEngine:
         self._phone_mode = False
         self._edge = "right"  # "left" | "right" | "top" | "bottom" | "none"
         self._sensitivity = 1.35
-        self._wheel_sensitivity = 1.0
+        self._wheel_scroll_pct = 12
         self._edge_switch_enabled = True
 
         self._thread: threading.Thread | None = None
@@ -190,8 +190,8 @@ class InputHookEngine:
     def set_sensitivity(self, value: float) -> None:
         self._sensitivity = max(0.3, min(4.0, float(value)))
 
-    def set_wheel_sensitivity(self, value: float) -> None:
-        self._wheel_sensitivity = max(0.2, min(3.0, float(value)))
+    def set_wheel_scroll_pct(self, pct: int) -> None:
+        self._wheel_scroll_pct = max(3, min(45, int(pct)))
 
     def set_phone_mode(self, active: bool, return_y_ratio: float | None = None) -> None:
         if active and not self._can_switch():
@@ -390,7 +390,8 @@ class InputHookEngine:
                         {
                             "type": "mouse_wheel",
                             "delta": int(delta),
-                            "scale": self._wheel_sensitivity,
+                            "scroll_pct": self._wheel_scroll_pct,
+                            "scale": round(self._wheel_scroll_pct / 12.0, 2),
                         }
                     )
                     return 1

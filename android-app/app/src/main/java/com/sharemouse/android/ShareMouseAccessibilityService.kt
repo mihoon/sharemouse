@@ -289,10 +289,14 @@ class ShareMouseAccessibilityService : AccessibilityService() {
                 if (!controlActive) return
                 val delta = msg.optInt("delta", 0)
                 if (delta == 0) return
-                val scale = msg.optDouble("scale", 1.0).toFloat().coerceIn(0.2f, 3.0f)
+                val scrollPct = if (msg.has("scroll_pct")) {
+                    msg.optDouble("scroll_pct", 12.0).toFloat()
+                } else {
+                    msg.optDouble("scale", 1.0).toFloat() * 12.0f
+                }.coerceIn(2.0f, 60.0f)
                 val notches = (kotlin.math.abs(delta) / 120f).coerceIn(0.35f, 3.0f)
-                val swipeLen = (screenH * 0.055f * notches * scale).coerceIn(48f, screenH * 0.35f)
-                val margin = (swipeLen + 24f).coerceAtMost(screenH * 0.45f)
+                val swipeLen = (screenH * (scrollPct / 100f) * notches).coerceIn(36f, screenH * 0.70f)
+                val margin = (swipeLen + 24f).coerceAtMost(screenH * 0.72f)
                 val startY = if (delta > 0) {
                     cursorY.coerceAtMost(screenH - margin).coerceAtLeast(10f)
                 } else {
@@ -303,7 +307,8 @@ class ShareMouseAccessibilityService : AccessibilityService() {
                 } else {
                     (startY - swipeLen).coerceAtLeast(10f)
                 }
-                performPreciseScroll(cursorX, startY, endY)
+                val moveMs = (95L + (swipeLen / screenH * 150f).toLong()).coerceIn(95L, 210L)
+                performPreciseScroll(cursorX, startY, endY, moveMs)
             }
 
             "nav" -> {
@@ -529,12 +534,12 @@ class ShareMouseAccessibilityService : AccessibilityService() {
      * Scrolls smoothly without triggering Android OverScroller fling inertia by holding
      * the touch stationary at endY for 55ms before lifting (0 release velocity).
      */
-    private fun performPreciseScroll(x: Float, startY: Float, endY: Float) {
+    private fun performPreciseScroll(x: Float, startY: Float, endY: Float, moveMs: Long = 115L) {
         val movePath = Path().apply {
             moveTo(x, startY)
             lineTo(x, endY)
         }
-        val moveStroke = GestureDescription.StrokeDescription(movePath, 0L, 115L, true)
+        val moveStroke = GestureDescription.StrokeDescription(movePath, 0L, moveMs, true)
         val callback = object : GestureResultCallback() {
             override fun onCompleted(gestureDescription: GestureDescription?) {
                 val holdPath = Path().apply { moveTo(x, endY) }

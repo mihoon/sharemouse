@@ -367,11 +367,11 @@ class ShareMouseWindow(QMainWindow):
         ctrl_layout.addLayout(sens_row)
 
         wheel_row = QHBoxLayout()
-        wheel_row.addWidget(QLabel("휠 스크롤 감도:"))
+        wheel_row.addWidget(QLabel("휠 스크롤 범위:"))
         self.slider_wheel = QSlider(Qt.Orientation.Horizontal)
-        self.slider_wheel.setRange(3, 25)
-        self.slider_wheel.setValue(10)
-        self.lbl_wheel = QLabel("1.0x")
+        self.slider_wheel.setRange(3, 45)
+        self.slider_wheel.setValue(12)
+        self.lbl_wheel = QLabel("12% (보통)")
         self.slider_wheel.valueChanged.connect(self._on_wheel_sens_changed)
         wheel_row.addWidget(self.slider_wheel)
         wheel_row.addWidget(self.lbl_wheel)
@@ -548,8 +548,8 @@ class ShareMouseWindow(QMainWindow):
             self.slider_sens.setValue(saved_sens)
             self._on_sens_changed(saved_sens)
 
-            saved_wheel = int(self._settings.value("wheel_sensitivity", 10))
-            saved_wheel = max(3, min(25, saved_wheel))
+            saved_wheel = int(self._settings.value("wheel_scroll_pct", 12))
+            saved_wheel = max(3, min(45, saved_wheel))
             self.slider_wheel.setValue(saved_wheel)
             self._on_wheel_sens_changed(saved_wheel)
 
@@ -604,11 +604,12 @@ class ShareMouseWindow(QMainWindow):
             self._settings.sync()
 
     def _on_wheel_sens_changed(self, value: int) -> None:
-        sens = value / 10.0
-        self.lbl_wheel.setText(f"{sens:.1f}x")
-        self.hook.set_wheel_sensitivity(sens)
+        pct = max(3, min(45, int(value)))
+        tag = "정밀" if pct <= 8 else ("보통" if pct <= 20 else "넓게")
+        self.lbl_wheel.setText(f"{pct}% ({tag})")
+        self.hook.set_wheel_scroll_pct(pct)
         if not self._loading_settings:
-            self._settings.setValue("wheel_sensitivity", int(value))
+            self._settings.setValue("wheel_scroll_pct", pct)
             self._settings.sync()
 
     def _handle_hook_event(self, event: dict[str, Any]) -> None:
