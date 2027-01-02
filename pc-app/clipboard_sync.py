@@ -164,20 +164,19 @@ class ClipboardSyncManager(QObject):
                     if p.is_file():
                         file_paths.append(p)
             if file_paths:
-                # Ignore echoes of files we just saved into our own clipboard temp directory
-                if not force and all(self._is_in_temp_root(p) for p in file_paths):
+                # Do NOT auto-send every Explorer Ctrl+C file copy; files are sent explicitly
+                # via the Explorer right-click menu ("ShareMouse — 폰으로 전송"), drag-and-drop,
+                # or the manual clipboard send button.
+                if not force:
                     return False
 
                 digest = hash_files(file_paths)
-                if not force and digest in (self._last_sent_hash, self._last_remote_hash):
-                    return False
-
                 total_bytes = sum(p.stat().st_size for p in file_paths)
                 if not allow_large_files and total_bytes > MAX_AUTO_FILE_BYTES:
                     mb = total_bytes / (1024 * 1024)
                     self._log(
                         f"복사된 파일({len(file_paths)}개, {mb:.1f} MB)이 자동 동기화 한도(50 MB)를 초과합니다. "
-                        "'클립보드 폰으로 전송' 버튼 또는 드래그로 전송하세요."
+                        "'클립보드 폰으로 전송' 버튼 또는 우클릭 메뉴로 전송하세요."
                     )
                     self._last_sent_hash = digest
                     return False
@@ -220,6 +219,20 @@ class ClipboardSyncManager(QObject):
         if force:
             self._log("PC 클립보드가 비어 있습니다.")
         return False
+
+    def send_files_explicit(self, paths: list[Path]) -> bool:
+        """Explicitly send selected files (e.g. from Explorer right-click menu) to phone clipboard & Downloads."""
+        valid = [p for p in paths if p.is_file()]
+        if not valid:
+            self._log("전송할 일반 파일이 없습니다 (폴더는 압축 후 전송해 주세요).")
+            return False
+        if not self._server.is_connected:
+            self._log("스마트폰이 연결되어 있지 않아 파일을 전송할 수 없습니다.")
+            return False
+        digest = hash_files(valid)
+        self._last_sent_hash = digest
+        self._send_files_async(valid, digest)
+        return True
 
     def _is_in_temp_root(self, p: Path) -> bool:
         try:

@@ -10,6 +10,8 @@ from __future__ import annotations
 
 import ctypes
 import datetime
+import json
+import socket
 import sys
 import tempfile
 import threading
@@ -149,6 +151,67 @@ def set_windows_autostart(enabled: bool) -> tuple[bool, str]:
         return False, str(exc)
 
 
+CONTEXT_MENU_REG_PATH = r"Software\Classes\*\shell\ShareMouseSendToPhone"
+CONTEXT_MENU_LABEL = "ShareMouse — 폰으로 전송"
+LOCAL_IPC_PORT = 27185
+
+
+def is_context_menu_enabled() -> bool:
+    try:
+        import winreg
+
+        with winreg.OpenKey(
+            winreg.HKEY_CURRENT_USER,
+            CONTEXT_MENU_REG_PATH + r"\command",
+            0,
+            winreg.KEY_READ,
+        ) as key:
+            val, _ = winreg.QueryValueEx(key, "")
+            return bool(str(val).strip())
+    except Exception:
+        return False
+
+
+def set_context_menu_enabled(enabled: bool) -> tuple[bool, str]:
+    try:
+        import winreg
+
+        if enabled:
+            with winreg.CreateKey(winreg.HKEY_CURRENT_USER, CONTEXT_MENU_REG_PATH) as key:
+                winreg.SetValueEx(key, "", 0, winreg.REG_SZ, CONTEXT_MENU_LABEL)
+                if getattr(sys, "frozen", False):
+                    winreg.SetValueEx(key, "Icon", 0, winreg.REG_SZ, f'"{Path(sys.executable).resolve()}",0')
+                else:
+                    ico = Path(__file__).resolve().parent / "sharemouse.ico"
+                    if ico.is_file():
+                        winreg.SetValueEx(key, "Icon", 0, winreg.REG_SZ, str(ico))
+            with winreg.CreateKey(winreg.HKEY_CURRENT_USER, CONTEXT_MENU_REG_PATH + r"\command") as cmd_key:
+                cmd = f'{_autostart_command()} --send-file "%1"'
+                winreg.SetValueEx(cmd_key, "", 0, winreg.REG_SZ, cmd)
+        else:
+            for sub in (CONTEXT_MENU_REG_PATH + r"\command", CONTEXT_MENU_REG_PATH):
+                try:
+                    winreg.DeleteKey(winreg.HKEY_CURRENT_USER, sub)
+                except FileNotFoundError:
+                    pass
+        return True, ""
+    except Exception as exc:
+        return False, str(exc)
+
+
+def send_files_via_ipc(paths: list[str], timeout: float = 2.5) -> bool:
+    """Forward file paths from Explorer --send-file invocation to the running ShareMouse instance."""
+    payload = (json.dumps({"type": "send_files", "paths": paths}, ensure_ascii=False) + "\n").encode("utf-8")
+    try:
+        with socket.create_connection(("127.0.0.1", LOCAL_IPC_PORT), timeout=timeout) as sock:
+            sock.sendall(payload)
+            sock.settimeout(timeout)
+            resp = sock.recv(64)
+            return b"ok" in resp
+    except OSError:
+        return False
+
+
 class UiSignals(QObject):
     log_msg = pyqtSignal(str)
     wfd_state = pyqtSignal(object)
@@ -162,6 +225,7 @@ class UiSignals(QObject):
     restore_update_btn = pyqtSignal()
     open_url = pyqtSignal(str)
     quit_requested = pyqtSignal()
+    ipc_files_received = pyqtSignal(list)
 
 
 DARK_QSS = """
@@ -266,6 +330,7 @@ class ShareMouseWindow(QMainWindow):
         self.signals.restore_update_btn.connect(self._restore_update_button)
         self.signals.open_url.connect(lambda u: QDesktopServices.openUrl(QUrl(u)))
         self.signals.quit_requested.connect(self._quit_app)
+        self.signals.ipc_files_received.connect(self._on_ipc_files_received)
 
         self._last_auto_wfd_peer_ip = ""
         self._force_quit = False
@@ -273,6 +338,13 @@ class ShareMouseWindow(QMainWindow):
         self._settings = QSettings("ShareMouse", "ShareMouse")
         self._loading_settings = False
         self._checking_update = False
+        self._ipc_stop = threading.Event()
+        self._ipc_sock: socket.socket | None = None
+        self._pending_ipc_files: list[Path] = []
+        self._ipc_flush_timer = QTimer(self)
+        self._ipc_flush_timer.setSingleShot(True)
+        self._ipc_flush_timer.setInterval(260)
+        self._ipc_flush_timer.timeout.connect(self._flush_pending_ipc_files)
 
         # Core engines
         self.server = ShareMouseServer(
@@ -315,6 +387,7 @@ class ShareMouseWindow(QMainWindow):
         self.wfd.start()
         self.adb.start()
         self.hook.start()
+        self._start_ipc_server()
         self._append_log(f"ShareMouse v{APP_VERSION} 준비 완료! 스마트폰 앱에서 Wi-Fi Direct 또는 같은 Wi-Fi로 연결하세요.")
         QTimer.singleShot(3000, lambda: self._check_updates_async(silent=True))
 
@@ -423,17 +496,21 @@ class ShareMouseWindow(QMainWindow):
         wheel_row.addWidget(self.lbl_wheel)
         ctrl_layout.addLayout(wheel_row)
 
-        self.chk_auto_clip = QCheckBox("양방향 클립보드 자동 동기화 (텍스트 · 이미지 · 파일 복사/붙여넣기)")
+        self.chk_auto_clip = QCheckBox("양방향 클립보드 자동 동기화 (텍스트 · 이미지 자동, 파일은 우클릭 메뉴로 전송)")
         self.chk_auto_clip.setChecked(True)
         self.chk_auto_clip.toggled.connect(self._on_auto_clip_toggled)
         ctrl_layout.addWidget(self.chk_auto_clip)
+
+        self.chk_context_menu = QCheckBox("탐색기 파일 우클릭 'ShareMouse — 폰으로 전송' 메뉴 등록")
+        self.chk_context_menu.toggled.connect(self._on_context_menu_toggled)
+        ctrl_layout.addWidget(self.chk_context_menu)
 
         self.chk_autostart = QCheckBox("Windows 부팅 시 자동 실행 (트레이로 시작)")
         self.chk_autostart.toggled.connect(self._on_autostart_toggled)
         ctrl_layout.addWidget(self.chk_autostart)
 
         hint = QLabel(
-            "💡 전환: Ctrl+Alt+S (복귀: Esc×2) | 📋 PC↔폰 어디서든 복사한 텍스트·이미지·파일을 Ctrl+V로 바로 붙여넣기 | 📁 탐색기 파일을 가장자리(또는 이 창)로 드래그하면 폰(Download/ShareMouse)으로 복사됩니다."
+            "💡 전환: Ctrl+Alt+S (복귀: Esc×2) | 📋 텍스트·이미지는 자동 클립보드 공유 | 📁 파일은 탐색기 우클릭 → 'ShareMouse — 폰으로 전송' (또는 드래그)으로 폰에 복사됩니다."
         )
         hint.setStyleSheet("color: #93C5FD; font-size: 12px;")
         hint.setWordWrap(True)
@@ -628,8 +705,33 @@ class ShareMouseWindow(QMainWindow):
             if autostart_on:
                 # Keep registered exe path up to date if ShareMouse.exe was moved
                 set_windows_autostart(True)
+
+            ctx_pref = self._settings.value("explorer_context_menu", True)
+            ctx_wanted = str(ctx_pref).lower() not in ("false", "0", "no")
+            if ctx_wanted:
+                ok_ctx, _ = set_context_menu_enabled(True)
+                self.chk_context_menu.setChecked(ok_ctx or is_context_menu_enabled())
+            else:
+                self.chk_context_menu.setChecked(is_context_menu_enabled())
         finally:
             self._loading_settings = False
+
+    def _on_context_menu_toggled(self, checked: bool) -> None:
+        if self._loading_settings:
+            return
+        ok, err = set_context_menu_enabled(checked)
+        if ok:
+            self._settings.setValue("explorer_context_menu", checked)
+            self._settings.sync()
+            state_str = "등록됨 (탐색기 우클릭 → 'ShareMouse — 폰으로 전송')" if checked else "해제됨"
+            self._append_log(f"탐색기 우클릭 메뉴: {state_str}")
+        else:
+            self._append_log(f"탐색기 우클릭 메뉴 설정 실패: {err}")
+            self._loading_settings = True
+            try:
+                self.chk_context_menu.setChecked(not checked)
+            finally:
+                self._loading_settings = False
 
     def _on_autostart_toggled(self, checked: bool) -> None:
         if self._loading_settings:
@@ -838,6 +940,7 @@ class ShareMouseWindow(QMainWindow):
                 download_file(release.exe_url, tmp_exe)
                 self.signals.log_msg.emit("[업데이트] 다운로드 완료 — 새 버전으로 교체 후 재실행합니다...")
                 # Release TCP/UDP ports and input hooks before launching the new executable
+                self._stop_ipc_server()
                 self.hook.stop()
                 self.server.stop()
                 if apply_windows_exe_update(tmp_exe):
@@ -851,8 +954,86 @@ class ShareMouseWindow(QMainWindow):
 
         threading.Thread(target=exe_worker, daemon=True, name="ExeUpdater").start()
 
+    # ------------------------------------------------------------------
+    # Local IPC server for Windows Explorer right-click "ShareMouse — 폰으로 전송"
+    # ------------------------------------------------------------------
+
+    def _start_ipc_server(self) -> None:
+        self._ipc_stop.clear()
+        try:
+            sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            sock.bind(("127.0.0.1", LOCAL_IPC_PORT))
+            sock.listen(8)
+            sock.settimeout(1.0)
+            self._ipc_sock = sock
+        except OSError:
+            self._ipc_sock = None
+            return
+
+        def loop() -> None:
+            while not self._ipc_stop.is_set() and self._ipc_sock:
+                try:
+                    conn, _ = self._ipc_sock.accept()
+                except socket.timeout:
+                    continue
+                except OSError:
+                    break
+                try:
+                    conn.settimeout(2.0)
+                    raw = b""
+                    while b"\n" not in raw and len(raw) < 262144:
+                        chunk = conn.recv(4096)
+                        if not chunk:
+                            break
+                        raw += chunk
+                    obj = json.loads(raw.decode("utf-8", errors="replace").strip() or "{}")
+                    if isinstance(obj, dict) and obj.get("type") == "send_files":
+                        paths = [str(p) for p in (obj.get("paths") or []) if p]
+                        if paths:
+                            self.signals.ipc_files_received.emit(paths)
+                    conn.sendall(b"ok\n")
+                except Exception:
+                    pass
+                finally:
+                    try:
+                        conn.close()
+                    except Exception:
+                        pass
+
+        threading.Thread(target=loop, daemon=True, name="LocalIpcServer").start()
+
+    def _stop_ipc_server(self) -> None:
+        self._ipc_stop.set()
+        if self._ipc_sock:
+            try:
+                self._ipc_sock.close()
+            except Exception:
+                pass
+            self._ipc_sock = None
+
+    def _on_ipc_files_received(self, raw_paths: list[str]) -> None:
+        for raw in raw_paths:
+            p = Path(raw)
+            if p.is_file() and p not in self._pending_ipc_files:
+                self._pending_ipc_files.append(p)
+        if self._pending_ipc_files:
+            self._ipc_flush_timer.start()
+
+    def _flush_pending_ipc_files(self) -> None:
+        if not self._pending_ipc_files:
+            return
+        batch = list(self._pending_ipc_files)
+        self._pending_ipc_files.clear()
+        self._append_log(
+            f"[우클릭 전송] {len(batch)}개 파일 폰으로 전송 요청: {', '.join(p.name for p in batch[:3])}"
+            + (f" 외 {len(batch) - 3}개" if len(batch) > 3 else "")
+        )
+        self.clipboard_sync.send_files_explicit(batch)
+
     def _quit_app(self) -> None:
         self._force_quit = True
+        self._stop_ipc_server()
         self.hook.stop()
         self.adb.stop()
         self.wfd.stop()
@@ -869,7 +1050,33 @@ class ShareMouseWindow(QMainWindow):
         self.hide()
 
 
+def _handle_send_file_cli() -> int | None:
+    """Fast path for Explorer right-click '--send-file <path>' without starting a second GUI."""
+    if "--send-file" not in sys.argv:
+        return None
+    idx = sys.argv.index("--send-file")
+    paths = [str(Path(a).resolve()) for a in sys.argv[idx + 1 :] if a and not a.startswith("--")]
+    if not paths:
+        return 0
+    if send_files_via_ipc(paths):
+        return 0
+    try:
+        ctypes.windll.user32.MessageBoxW(
+            None,
+            "ShareMouse가 실행 중이 아닙니다.\n먼저 ShareMouse를 실행하고 스마트폰과 연결한 뒤 다시 시도해 주세요.",
+            "ShareMouse — 폰으로 전송",
+            0x30,  # MB_ICONWARNING
+        )
+    except Exception:
+        pass
+    return 1
+
+
 def main() -> int:
+    cli_rc = _handle_send_file_cli()
+    if cli_rc is not None:
+        return cli_rc
+
     cleanup_old_exe()
     # Boost process priority slightly so background media playback doesn't starve the mouse hook
     try:
